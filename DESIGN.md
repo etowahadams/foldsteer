@@ -228,6 +228,25 @@ The prototype's `_mols_from_atom_array` does this reconstruction. It restricts
 to ligand chains — polymer geometry is already well handled by the network, and
 Boltz likewise scopes its bounds-matrix term to non-polymer entities.
 
+Three details in that reconstruction only became apparent against real OF3
+input, and each failed *silently* rather than raising:
+
+1. `molecule_type_id` holds `MoleculeType` **integers** (`LIGAND == 3`), not
+   names. Selecting ligands by string dropped every one of them, leaving an
+   empty constraint set and steering that did nothing.
+2. biotite bond orders 5 and 6 are `AROMATIC_SINGLE` and `AROMATIC_DOUBLE`, not
+   two spellings of `AROMATIC`. Mapping both onto RDKit's `AROMATIC` throws the
+   Kekulé structure away and sanitization then fails on nearly every aromatic
+   ligand — which the extractor logs and skips, so again: no constraints.
+3. Stereo must be perceived from `ref_pos`, OF3's reference-conformer feature
+   (RDKit's own generated conformer per component). `atom_array.coord` is the
+   obvious candidate and the wrong one: at inference it holds no meaningful
+   coordinates, because it is what the model is about to predict.
+
+The lesson generalizes past OF3 — every one of these turns steering into a
+no-op without an error — so the adapter counts what it found (`STATS`) and
+`tests/test_of3_extraction.py` pins all three.
+
 ### 5.3 The precedent to imitate
 
 OF3 already has a feature shaped exactly like steering: pocket constraints.
@@ -298,6 +317,17 @@ Monkey-patching the bound method rather than subclassing is deliberate: OF3
 builds `SampleDiffusion` inside the model's `__init__` from a config dict, so
 substituting the class means rebuilding the model. Patching the method leaves
 checkpoint loading untouched and makes the change reversible within a process.
+
+That form needs the model object, which under OF3's own runner does not exist
+yet: Lightning constructs the model inside `InferenceExperimentRunner`, so
+there is no seam to reach the sampler beforehand.
+`patch_sample_diffusion_class(config)` closes the gap by wrapping
+`SampleDiffusion.__init__`, so every sampler Lightning builds afterwards is
+handed to the same instance-level patch above. The cost is that the CLI must be
+invoked in-process (`cli.main(["predict", ...], standalone_mode=False)`) — a
+subprocess builds its model in a different interpreter and runs unsteered, with
+no error. `examples/run_of3_steered.py` is the whole activation path, and the
+`STATS` counters exist so a silently unsteered run is visible.
 
 For upstreaming rather than bolting on, the same engine calls would go directly
 into `_sample_rollout` behind a `steering_config` argument defaulting to

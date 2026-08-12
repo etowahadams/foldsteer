@@ -1,0 +1,20 @@
+{
+  "queries": {
+    "sh2_ptyr": {
+      "chains": [
+        {
+          "molecule_type": "protein",
+          "chain_ids": ["A"],
+          "description": "SH2 domain (PDB 9EHA, chain A)",
+          "sequence": "GSGMTSRRWFHPNITGVEAENLLLTRGVDGSFLARPSKSNPGDFTLSVRRNGAVTHIKIQNTGDYYDLYGGEKFATLAELVQYYMEHHGQLKEKNGDVIELKYPLNCAD"
+        },
+        {
+          "molecule_type": "ligand",
+          "chain_ids": ["B"],
+          "description": "phosphotyrosine: one chiral centre, one aromatic ring, one phosphate",
+          "smiles": "N[C@@H](Cc1ccc(OP(=O)(O)O)cc1)C(=O)O"
+        }
+      ]
+    }
+  }
+}

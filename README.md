@@ -26,20 +26,35 @@ pip install -e '.[openfold3]'    # with the OpenFold3 adapter
 
 ## Use with OpenFold3
 
+Under OF3's runner Lightning builds the model itself, so patch the class before
+inference and invoke the CLI **in the same process**:
+
 ```python
 from foldsteer import default_config
-from foldsteer.adapters.openfold3 import patch_sample_diffusion
+from foldsteer.adapters.openfold3 import patch_sample_diffusion_class
+from openfold3.run_openfold import cli
 
-unpatch = patch_sample_diffusion(model, default_config(num_particles=3))
-# ... run inference as normal ...
+unpatch = patch_sample_diffusion_class(default_config(fk_steering=False))
+cli.main(["predict", "--query-json", ..., "--output-dir", ...],
+         standalone_mode=False)
 unpatch()
 ```
 
-Guidance alone (cheaper, most of the benefit):
+If you already hold the model object, patch that instance instead:
 
 ```python
-patch_sample_diffusion(model, default_config(fk_steering=False))
+from foldsteer.adapters.openfold3 import patch_sample_diffusion
+
+unpatch = patch_sample_diffusion(model, default_config(num_particles=3))
 ```
+
+Guidance only is the default above: it is the cheaper half and carries most of
+the benefit. Feynman-Kac steering reuses OF3's rollout-sample axis as the
+particle axis, so `num_diffusion_samples` must be a multiple of `num_particles`
+and fewer structures come back than were sampled.
+
+A complete runnable example — query JSON, both arms, and how to confirm
+steering actually fired — is in [`examples/`](examples/README.md).
 
 ## Use standalone
 
@@ -77,7 +92,7 @@ is inert on structures the model already got right.
 ## Tests
 
 ```bash
-pytest tests/ -q      # 17 tests, no GPU or model weights required
+pytest tests/ -q      # 31 tests, no GPU or model weights required
 ```
 
 Every analytic gradient is checked against autograd (max error ~1e-15). See
@@ -87,6 +102,9 @@ validation results.
 ## Status
 
 Prototype. The engine, potentials, and RDKit extraction are tested. The
-OpenFold3 `AtomArray` reconstruction path is written against the OF3 API but
-has only been exercised on synthetic arrays — run it against real inference
-output before relying on it.
+OpenFold3 `AtomArray` reconstruction path has now been exercised against real
+OF3 inference input — which turned up three silent failures in it (integer
+`MoleculeType` ids, Kekulé order on aromatic bonds, stereo perceived from
+`ref_pos` rather than the not-yet-predicted `coord`), all fixed and pinned by
+`tests/test_of3_extraction.py`. Steering quality itself has not been benchmarked
+at scale from this repo.

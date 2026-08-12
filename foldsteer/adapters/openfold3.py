@@ -47,14 +47,96 @@ from .rdkit_source import context_from_mols, vdw_radius
 
 logger = logging.getLogger(__name__)
 
+# Diagnostics for a run. Steering failing quietly -- no ligand found, no
+# guidance step taken -- looks exactly like steering working, so a counter is
+# the cheapest way to tell the two apart. See ``reset_stats``.
+STATS: dict[str, Any] = {
+    "targets": 0,        # batches a ChemicalContext was built for
+    "ligand_chains": 0,  # ligand chains rebuilt across those batches
+    "guided_steps": 0,   # denoising steps guidance ran at
+    "contexts": [],      # per-target ChemicalContext.summary() strings
+}
 
-def _mols_from_atom_array(atom_array) -> tuple[list, list[dict[int, int]]]:
+
+def reset_stats() -> None:
+    """Zero :data:`STATS`, e.g. between targets or between A/B arms."""
+    STATS.update(targets=0, ligand_chains=0, guided_steps=0, contexts=[])
+
+
+# ``MoleculeType.LIGAND`` from ``openfold3.core.data.resources.residues``.
+# Hardcoded rather than imported: this module must not import OpenFold3 at
+# module scope (see pyproject.toml), and the enum is part of OF3's on-disk
+# feature format, so it is as stable as the feature itself.
+_MOLECULE_TYPE_LIGAND = 3
+
+
+def _ligand_mask(atom_array) -> np.ndarray:
+    """Per-atom ligand mask, robust to how ``molecule_type_id`` is stored.
+
+    OF3 writes ``MoleculeType`` integers and the annotation holds int64, so a
+    string comparison silently matches nothing and every ligand is dropped.
+    Some paths and tests carry strings instead; accept both rather than
+    guessing.
+    """
+    try:
+        raw = np.asarray(atom_array.molecule_type_id)
+    except AttributeError:
+        hetero = getattr(atom_array, "hetero", None)
+        return (np.asarray(hetero, dtype=bool) if hetero is not None
+                else np.zeros(len(atom_array), dtype=bool))
+
+    if raw.dtype.kind in "iub":
+        return raw == _MOLECULE_TYPE_LIGAND
+    return np.isin(np.char.upper(raw.astype(str)),
+                   ["LIGAND", "SMALLMOLECULE", str(_MOLECULE_TYPE_LIGAND)])
+
+
+# biotite ``BondType`` -> (RDKit BondType name, is_aromatic). The aromatic
+# family carries its Kekule order in the name, so the order survives and
+# aromaticity is flagged separately on the bond and its atoms. Collapsing
+# AROMATIC_SINGLE and AROMATIC_DOUBLE onto ``AROMATIC`` loses the Kekule
+# structure and RDKit then fails to kekulize almost every aromatic ligand.
+_BOND_ORDER = {
+    0: ("SINGLE", False),   # ANY -- no information
+    1: ("SINGLE", False),
+    2: ("DOUBLE", False),
+    3: ("TRIPLE", False),
+    4: ("QUADRUPLE", False),
+    5: ("SINGLE", True),    # AROMATIC_SINGLE
+    6: ("DOUBLE", True),    # AROMATIC_DOUBLE
+    7: ("TRIPLE", True),    # AROMATIC_TRIPLE
+    8: ("DATIVE", False),   # COORDINATION
+    9: ("AROMATIC", True),  # AROMATIC, order unspecified
+}
+
+
+def _reference_coords(ref_pos) -> Optional[np.ndarray]:
+    """OF3's ``ref_pos`` feature as an ``[n_atoms, 3]`` array, or ``None``."""
+    if ref_pos is None:
+        return None
+    if hasattr(ref_pos, "detach"):
+        ref_pos = ref_pos.detach().cpu().numpy()
+    coords = np.asarray(ref_pos, dtype=float)
+    while coords.ndim > 2:
+        coords = coords[0]
+    return coords if coords.ndim == 2 else None
+
+
+def _mols_from_atom_array(
+    atom_array,
+    ref_pos=None,
+) -> tuple[list, list[dict[int, int]]]:
     """Recover per-ligand RDKit molecules from an OF3 ``AtomArray``.
 
     OF3 keeps ligand chemistry in the ``AtomArray``'s ``BondList`` (with bond
     orders) plus per-atom elements. That is enough to rebuild an RDKit ``Mol``
     per ligand chain and run the standard perception, which is what the
     constraint extractors need.
+
+    ``ref_pos`` is OF3's reference-conformer feature -- RDKit's own generated
+    conformer per component -- and is where the intended chirality lives.
+    ``atom_array.coord`` is *not* usable here: at inference it holds no
+    meaningful coordinates, since it is what the model is about to predict.
 
     Returns ``(mols, idx_maps)`` where each ``idx_map`` sends molecule-local
     atom indices to global indices in the OF3 coordinate tensor.
@@ -66,16 +148,7 @@ def _mols_from_atom_array(atom_array) -> tuple[list, list[dict[int, int]]]:
     # geometry is already well handled by the network and is better left to
     # the steric term, exactly as Boltz restricts its bounds-matrix potential
     # to non-polymer entities.
-    try:
-        is_ligand = np.asarray(
-            [str(t).upper() in ("LIGAND", "SMALLMOLECULE")
-             for t in atom_array.molecule_type_id]
-        )
-    except AttributeError:
-        hetero = getattr(atom_array, "hetero", None)
-        is_ligand = (np.asarray(hetero, dtype=bool) if hetero is not None
-                     else np.zeros(len(atom_array), dtype=bool))
-
+    is_ligand = _ligand_mask(atom_array)
     if not is_ligand.any():
         return [], []
 
@@ -84,13 +157,7 @@ def _mols_from_atom_array(atom_array) -> tuple[list, list[dict[int, int]]]:
         logger.warning("foldsteer: AtomArray carries no bonds; skipping ligands")
         return [], []
 
-    order_map = {
-        1: rdchem.BondType.SINGLE,
-        2: rdchem.BondType.DOUBLE,
-        3: rdchem.BondType.TRIPLE,
-        5: rdchem.BondType.AROMATIC,
-        6: rdchem.BondType.AROMATIC,
-    }
+    coords = _reference_coords(ref_pos)
 
     mols, idx_maps = [], []
     chain_ids = np.asarray(atom_array.chain_id)
@@ -98,28 +165,37 @@ def _mols_from_atom_array(atom_array) -> tuple[list, list[dict[int, int]]]:
         sel = np.where((chain_ids == chain) & is_ligand)[0]
         if sel.size < 2:
             continue  # a lone ion has no internal geometry to restrain
-        global_of = {int(g): i for i, g in enumerate(sel)}
+        local_of = {int(g): i for i, g in enumerate(sel)}
 
         rw = Chem.RWMol()
         for g in sel:
             sym = str(atom_array.element[g]).capitalize()
             rw.AddAtom(Chem.Atom(sym))
         for a1, a2, order in bonds[:, :3]:
-            if int(a1) in global_of and int(a2) in global_of:
-                rw.AddBond(global_of[int(a1)], global_of[int(a2)],
-                           order_map.get(int(order), rdchem.BondType.SINGLE))
+            if int(a1) not in local_of or int(a2) not in local_of:
+                continue
+            name, aromatic = _BOND_ORDER.get(int(order), ("SINGLE", False))
+            i, j = local_of[int(a1)], local_of[int(a2)]
+            rw.AddBond(i, j, getattr(rdchem.BondType, name))
+            if aromatic:
+                rw.GetBondBetweenAtoms(i, j).SetIsAromatic(True)
+                rw.GetAtomWithIdx(i).SetIsAromatic(True)
+                rw.GetAtomWithIdx(j).SetIsAromatic(True)
+
         mol = rw.GetMol()
         try:
             Chem.SanitizeMol(mol)
-            # Stereo perception needs 3D coordinates; use the reference pose
-            # if the AtomArray carries one.
-            if hasattr(atom_array, "coord"):
-                conf = Chem.Conformer(mol.GetNumAtoms())
-                for local, g in enumerate(sel):
-                    x, y, z = (float(v) for v in atom_array.coord[g])
-                    conf.SetAtomPosition(local, (x, y, z))
-                mol.AddConformer(conf, assignId=True)
-                Chem.AssignStereochemistryFrom3D(mol)
+            # Stereo perception needs 3D coordinates; use the reference
+            # conformer when the batch carries one and it is not degenerate.
+            if coords is not None and sel.max() < len(coords):
+                pos = coords[sel]
+                if np.isfinite(pos).all() and np.ptp(pos, axis=0).max() > 1e-6:
+                    conf = Chem.Conformer(mol.GetNumAtoms())
+                    for local, xyz in enumerate(pos):
+                        conf.SetAtomPosition(local,
+                                             tuple(float(v) for v in xyz))
+                    mol.AddConformer(conf, assignId=True)
+                    Chem.AssignStereochemistryFrom3D(mol)
             Chem.AssignStereochemistry(mol, cleanIt=True, force=True)
         except Exception as exc:
             logger.warning("foldsteer: could not sanitize ligand %s (%s)",
@@ -140,7 +216,10 @@ def context_from_of3_batch(
     """Build a :class:`ChemicalContext` from an OpenFold3 inference batch.
 
     Returns ``None`` when the batch has no ligand chemistry to constrain, which
-    the caller should treat as "run unsteered".
+    the caller should treat as "run unsteered". A ligand-free target is left
+    alone deliberately: the only term that would still apply is the O(N^2)
+    steric one, and paying it across a whole complex buys no chemical validity
+    the network does not already deliver on polymers.
     """
     atom_arrays = batch.get("atom_array")
     if atom_arrays is None:
@@ -152,7 +231,11 @@ def context_from_of3_batch(
     atom_array = (atom_arrays[batch_index]
                   if isinstance(atom_arrays, (list, tuple)) else atom_arrays)
 
-    mols, idx_maps = _mols_from_atom_array(atom_array)
+    mols, idx_maps = _mols_from_atom_array(atom_array,
+                                           ref_pos=batch.get("ref_pos"))
+    if not mols:
+        logger.info("foldsteer: no ligand chains with >=2 atoms; nothing to steer")
+        return None
 
     atom_mask = batch["atom_mask"]
     n_atoms = int(atom_mask.shape[-1])
@@ -164,18 +247,18 @@ def context_from_of3_batch(
     # The AtomArray may be shorter than the padded coordinate tensor.
     n_real = min(len(elements), n_atoms)
     padded_elements = elements[:n_real] + ["C"] * (n_atoms - n_real)
+    pad_chain = int(chain_idx[:n_real].max()) + 1 if n_real else 0
     padded_chain = np.concatenate([
         chain_idx[:n_real],
-        np.full(n_atoms - n_real, chain_idx[:n_real].max() + 1 if n_real else 0),
+        np.full(n_atoms - n_real, pad_chain),
     ]).astype(int)
 
     pad_mask = np.zeros(n_atoms, dtype=bool)
     pad_mask[:n_real] = True
-    mask_row = atom_mask[batch_index] if atom_mask.dim() > 1 else atom_mask
-    pad_mask &= mask_row.detach().cpu().numpy().astype(bool)[:n_atoms]
-
-    if not mols:
-        logger.info("foldsteer: no ligand chains found; steric term only")
+    # atom_mask is [B, ..., N]; flatten every leading axis rather than
+    # assuming 2D, which would leave a stray axis on [B, 1, N].
+    mask_row = atom_mask.reshape(-1, n_atoms)[0]
+    pad_mask &= mask_row.detach().cpu().numpy().astype(bool)
 
     ctx = context_from_mols(
         mols, idx_maps, n_atoms=n_atoms,
@@ -184,7 +267,10 @@ def context_from_of3_batch(
         atom_pad_mask=pad_mask.tolist(),
         device=device,
     )
-    logger.info("foldsteer: %s", ctx.summary())
+    STATS["targets"] += 1
+    STATS["ligand_chains"] += len(mols)
+    STATS["contexts"].append(ctx.summary())
+    logger.info("foldsteer: %d ligand chain(s); %s", len(mols), ctx.summary())
     return ctx
 
 
@@ -263,6 +349,8 @@ def patch_sample_diffusion(
             flat = xl_denoised.reshape(-1, *xl_denoised.shape[-2:])
             update = engine.guide(flat, steering_t)
             xl_denoised = (flat + update).reshape_as(xl_denoised)
+            if config.guidance:
+                STATS["guided_steps"] += 1
 
             scaled_update = (
                 update * -1.0 * sampler.step_scale * (c_tau - t) / t
@@ -300,5 +388,55 @@ def patch_sample_diffusion(
 
     def unpatch() -> None:
         sampler._sample_rollout = original
+
+    return unpatch
+
+
+def patch_sample_diffusion_class(
+    config: Optional[SteeringConfig] = None,
+) -> Callable[[], None]:
+    """Steer every ``SampleDiffusion`` built from now on. Returns an unpatcher.
+
+    :func:`patch_sample_diffusion` needs the model instance, but under OF3's
+    runner Lightning constructs the model itself, so there is no seam to reach
+    the sampler beforehand. Wrapping ``SampleDiffusion.__init__`` and handing
+    :func:`patch_sample_diffusion` a shim exposing the freshly built sampler
+    applies the same patch to the real instance:
+
+    >>> unpatch = patch_sample_diffusion_class(default_config(fk_steering=False))
+    >>> ...                       # run the OF3 CLI *in this process*
+    >>> unpatch()
+
+    In-process matters: a patched class only affects models constructed after
+    the patch, in the same interpreter. Shelling out to ``run_openfold`` builds
+    the model somewhere else and steering will not apply.
+    """
+    import types
+
+    from openfold3.core.model.structure.diffusion_module import SampleDiffusion
+
+    config = config or default_config()
+    original_init = SampleDiffusion.__init__
+    unpatchers: list[Callable[[], None]] = []
+
+    def patched_init(self, *args, **kwargs):
+        original_init(self, *args, **kwargs)
+        shim = types.SimpleNamespace(sample_diffusion=self)
+        unpatchers.append(patch_sample_diffusion(shim, config))
+
+    SampleDiffusion.__init__ = patched_init
+
+    logger.info(
+        "foldsteer enabled: guidance=%s num_gd_steps=%d fk_steering=%s "
+        "num_particles=%d terms=%d",
+        config.guidance, config.num_gd_steps, config.fk_steering,
+        config.num_particles, len(config.terms),
+    )
+
+    def unpatch() -> None:
+        SampleDiffusion.__init__ = original_init
+        for u in unpatchers:
+            u()
+        unpatchers.clear()
 
     return unpatch
