@@ -21,7 +21,6 @@ import json
 import logging
 import sys
 
-
 def main() -> int:
     ap = argparse.ArgumentParser(
         description=__doc__,
@@ -52,10 +51,12 @@ def main() -> int:
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
-
-    from openfold3.entry_points.import_utils import _torch_gpu_setup
-    _torch_gpu_setup()
-
+    from openfold3.entry_points.import_utils import (
+        _configure_torch_backend,
+        _enable_tf32,
+    )
+    _configure_torch_backend()
+        
     unpatch = None
     if args.steer:
         from foldsteer import default_config

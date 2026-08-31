@@ -60,6 +60,12 @@ patches at runtime. You need OF3 >= 0.4.5 (or any `main` carrying
 `SampleDiffusion._sample_rollout`; at tag 0.4.4 that loop is still inlined in
 `forward` and the adapter will raise `AttributeError`).
 
+For example 
+```bash
+pixi shell -e openfold3-cuda12 --manifest-path ~/workspace/openfold-3/pixi.toml
+python -m pip install --no-deps --editable . 
+```
+
 ## Use with OpenFold3
 
 From the command line, `examples/run_of3_steered.py` does the patches OF3 inference to use the steering.
@@ -67,13 +73,23 @@ It passes everything after `--` straight to `run_openfold
 predict`, so the steered and unsteered arms take identical OF3 arguments:
 
 ```bash
-python examples/run_of3_steered.py --steer --num-gd-steps 20 \
+
+run_openfold predict \
+  --query_json examples/query_protein_ligand.json \
+  --use_msa_server false \
+  --use_templates false \
+  --output_dir output/standard/
+
+python examples/run_of3_steered.py \
+    --steer \
+    --num-gd-steps 20 \
     --stats-json steering_stats.json -- \
     --query_json examples/query_protein_ligand.json \
-    --inference_ckpt_path /path/to/of3-p2-155k.pt \
+    --inference_ckpt_path ~/.openfold3/of3-ob-2025-06-30-174k.pt \
     --num_diffusion_samples 5 \
-    --use_msa_server false --use_templates false \
-    --output_dir out_steered
+    --use_msa_server false \
+    --use_templates false \
+    --output_dir output/steered/
 ```
 
 Swap `--steer` for `--no-steer` to get the baseline. **Always check the
