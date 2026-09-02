@@ -79,6 +79,64 @@ Chirality deserves special mention: it is the one property here that cannot be
 repaired by post-hoc relaxation, because inverting a center requires passing
 through a planar transition state. It has to be enforced *during* sampling.
 
+### Where the flat-bottom form is the wrong choice
+
+The bounded gradient is right for a clash and wrong for chirality, and the
+difference shows up exactly where it matters. Because `|dE/dv| = k` outside the
+interval no matter how far outside, the descent converges *linearly*: an
+inverted center needs about 1.1 rad of travel and gets the same restoring force
+at 1.1 rad as at 0.01. At the shipped `num_gd_steps = 20` and a chirality
+weight of 0.1 it runs out of iterations partway, leaving centers *at* the
+planar configuration — neither inverted nor correct, and resolved by whichever
+side the next denoiser call favors. Measured on mirrored drug-like ligands,
+one guidance call repairs ~81-92% of inverted centers at those defaults, with
+nothing pushing back.
+
+`examples/stereo5/` ablates the candidate fixes one at a time. **Only raising
+the weight moves chirality** (the hard class goes 45% → 57% → 70% as the
+chirality weight goes 0.1 → 0.3 → 1.0), and its only cost is geometric — bond
+lengths break in 35 of 120 poses at weight 0.3, so raise `BoundsMatrixPotential`
+alongside it and read the PoseBusters columns, not just the stereo one.
+
+Three attempts to get that gain *without* the geometric cost were measured and
+all failed, which is worth recording so they are not retried:
+
+- an **oriented-volume potential** with a quadratic penalty — smooth through the
+  barrier and self-limiting, and genuinely the gentlest arm measured (98%
+  validity, 0.84× cost), but no better at repair than the improper (91.4%,
+  identical to shipped). Removed again; it earned nothing.
+- **compensating the Euler attenuation** (below) — null.
+- a **trust region** on the descent step — restores the geometry exactly and
+  removes the repair with it, at any weight or ratio. The large excursions that
+  break bonds are the same ones that cross the barrier.
+
+### The guidance never fully reaches the coordinates
+
+The Euler step is `x <- (1-a)·x_noisy + a·x_denoised` with
+`a = step_scale·(t - c_tau)/t`, so only a fraction `a` of a correction made to
+`x0` reaches the coordinates. On OF3's schedule (`sigma_data=16, s_max=160,
+s_min=4e-4, p=7`, 200 steps, `gamma_0=0.8`, `gamma_min=1.0`, `step_scale=1.5`)
+that fraction is **0.69-0.74 while churn is on and falls off a cliff to
+0.13-0.25 for the last 40 steps**, the moment `c_tau` drops below `gamma_min`.
+So guidance is strongest in the phase where the injected noise (std 1.7 Å at
+step 159) swamps it, and ~5.5x weaker in the deterministic tail where the
+geometry is actually locked in.
+
+The obvious inference — that this is what limits the repair — is **wrong, and
+was measured**. Adding the discarded `(1-a)` back, so the realized displacement
+equals the intended one at every noise level, changes nothing: 91.2% against
+91.4% for the shipped behaviour, and 43% against 45% on the hard class. The
+implementation was removed again after the ablation.
+
+The attenuation is real; it just is not what binds. Guidance runs at every one
+of the 200 steps and ~70% of it survives through the 160 churn steps, so there
+is no shortage of accumulated displacement. What limits the repair is the
+denoiser re-predicting its own answer on the next step: guidance is in a
+tug-of-war with the model's own gradient, so what matters is the restraint's
+strength *relative to* that, not the fraction surviving the integrator. Boltz
+has the same attenuation and the same convention, and its published weights
+were tuned against it.
+
 ---
 
 ## 3. Mechanism 2 — Feynman-Kac steering

@@ -32,16 +32,27 @@ moved by a net +1 (p = 1.0). Nearly all of the gain is sterics —
 `minimum_distance_to_protein` failures fall 25 → 0; chirality is second
 (9 → 4).
 
-Caveat: 10 of 161 multi-atom ligand chains were skipped because RDKit rejected
-the molecule rebuilt from `atom_array` (valence errors on quaternary nitrogen
-and boron, which need a formal charge the rebuild does not assign), leaving 7 of
-the 100 targets unsteered and still counted in the steered arm.
+Caveat (fixed since): 10 of 161 multi-atom ligand chains were skipped because
+RDKit rejected the molecule rebuilt from `atom_array` (valence errors on
+quaternary nitrogen and boron, which need a formal charge the rebuild does not
+assign), leaving 7 of the 100 targets unsteered and still counted in the steered
+arm. `_repair_formal_charges` now assigns the charge the bonding implies and
+retries, and `STATS` reports `skipped_chains` and `charge_repaired_chains` so a
+recurrence is visible in the run output rather than only in a re-analysis.
+
+## Stereochemistry
+
+`examples/stereo5/` is a change-at-a-time ablation of the chirality restraint on
+the five targets whose predictions fail the PoseBusters `tetrahedral_chirality`
+check, with a per-stereocentre readout scored against the **query** SMILES
+rather than the crystal ligand. See `DESIGN.md` §2 for why the shipped
+flat-bottom restraint under-converges on an inverted centre, and
+`examples/stereo5/README.md` for the measured result.
 
 
 # TODOs
 
-- Test out the FK steering to see how much better / slower that is 
-- See how valency errors can be overcome (possibly some change to featureization is needed?)
+- Test out the FK steering to see how much better / slower that is
 
 # Usage 
 
@@ -56,9 +67,14 @@ pip install -e '.[openfold3]'    # with the OpenFold3 adapter
 environment with `pip install -e . --no-deps` — it must share the interpreter
 with OF3 (see below), and `--no-deps` keeps pip from touching your pinned
 torch. Nothing about the OF3 install changes; foldsteer imports it lazily and
-patches at runtime. You need OF3 >= 0.4.5 (or any `main` carrying
-`SampleDiffusion._sample_rollout`; at tag 0.4.4 that loop is still inlined in
-`forward` and the adapter will raise `AttributeError`).
+patches at runtime. (`PYTHONPATH=/path/to/foldsteer` works too, and leaves a
+shared env untouched.)
+
+The adapter picks whichever seam the host exposes: `SampleDiffusion._sample_rollout`
+on OF3 >= 0.4.5, or `SampleDiffusion.forward` where the denoising loop is still
+inlined — OF3 at tag 0.4.4 and earlier, and **OpenBind**. The `forward` seam
+reproduces the host's own `xl` initialisation, so an unsteered run consumes the
+RNG in the same order.
 
 ## Use with OpenFold3
 

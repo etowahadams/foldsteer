@@ -89,21 +89,51 @@ def bounds_constraints(
 def chiral_constraints(
     mol: Mol, idx_map: Mapping[int, int]
 ) -> tuple[list[tuple[int, int, int, int]], list[bool]]:
-    """Improper-dihedral quadruples for assigned tetrahedral centers.
+    """Improper-dihedral quadruples for every specified tetrahedral center.
 
     Substituents are ordered by CIP rank, so the sign of the improper dihedral
-    over ``(n1, n2, n3, center)`` distinguishes R from S. Only sp3 centers with
+    over ``(n1, n2, n3, center)`` fixes the configuration. Only sp3 centers with
     at most four neighbors are emitted; anything else has no well-defined
     tetrahedral improper.
+
+    Two deliberate choices about *which* centers count and *how* the target is
+    derived, both aimed at the same failure:
+
+    ``Chem.FindMolChiralCenters(mol, includeUnassigned=False)`` returns only
+    **uppercase R/S** — true CIP stereocenters. Stereochemistry on a saturated
+    ring where the molecule is achiral overall (a 1,4-disubstituted cyclohexane,
+    cis versus trans) is reported by RDKit as lowercase ``r``/``s``, and that
+    call returns *nothing* for it. Such centers were therefore never restrained,
+    silently: on ``rnp_post_2025`` that is 24 of 3186 specified centers, but it
+    is **total** for the four molecules it hits. ``FindPotentialStereo`` covers
+    both, and cis/trans on a saturated ring is exactly the kind of thing a
+    medicinal chemist means by "the model must respect my stereo".
+
+    The target is then taken from the **reference conformer's own geometry**
+    rather than from a CIP letter. That is what makes the wider enumeration
+    usable — ``r``/``s`` carries no R/S label to compare against — and it drops
+    the dependence on CIP labelling altogether, which is what allowed the gap in
+    the first place. On true R/S centers the two agree exactly, verified in
+    ``tests/test_chirality_convention.py``.
     """
     idx: list[tuple[int, int, int, int]] = []
     is_r: list[bool] = []
     if not all(a.HasProp("_CIPRank") for a in mol.GetAtoms()):
         return idx, is_r
+    if not mol.GetNumConformers():
+        # No geometry to read the target from. Stereo is perceived from the
+        # reference conformer in the first place, so this means the caller has
+        # nothing to restrain toward.
+        logger.warning("foldsteer: mol has no conformer; no chiral constraints")
+        return idx, is_r
 
-    for center_idx, orientation in Chem.FindMolChiralCenters(
-        mol, includeUnassigned=False
-    ):
+    conformer = mol.GetConformer()
+    for entry in Chem.FindPotentialStereo(mol):
+        if str(entry.type) != "Atom_Tetrahedral":
+            continue
+        if str(entry.specified) != "Specified":
+            continue  # unspecified: nothing was asked for, nothing to enforce
+        center_idx = int(entry.centeredOn)
         center = mol.GetAtomWithIdx(center_idx)
         if center.GetHybridization() != HybridizationType.SP3:
             continue
@@ -120,8 +150,21 @@ def chiral_constraints(
         quad = (*ranked[:3], center_idx)
         if all(a in idx_map for a in quad):
             idx.append(tuple(idx_map[a] for a in quad))  # type: ignore[arg-type]
-            is_r.append(orientation == "R")
+            is_r.append(_reference_improper_sign(conformer, *quad) > 0.0)
     return idx, is_r
+
+
+def _reference_improper_sign(conformer, i: int, j: int, k: int, l: int) -> float:
+    """Sign of the improper dihedral ``(i, j, k, l)`` in a conformer.
+
+    Matches :class:`foldsteer.potentials.DihedralVariable` exactly — same
+    cross-product convention — so the restraint's dead zone lands on the side
+    the reference conformer is already on.
+    """
+    pos = conformer.GetPositions()
+    r_ij, r_kj, r_kl = pos[i] - pos[j], pos[k] - pos[j], pos[k] - pos[l]
+    n_ijk, n_jkl = np.cross(r_ij, r_kj), np.cross(r_kj, r_kl)
+    return float(np.sign(np.dot(r_kj, np.cross(n_ijk, n_jkl))))
 
 
 def stereo_constraints(

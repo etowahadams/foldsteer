@@ -220,13 +220,29 @@ class SteeringEngine:
 # --------------------------------------------------------------------------
 # Default configuration
 # --------------------------------------------------------------------------
-def default_terms() -> tuple[Term, ...]:
+def default_terms(
+    weight_overrides: Optional[Mapping[str, Any]] = None,
+    interval_overrides: Optional[Mapping[str, int]] = None,
+) -> tuple[Term, ...]:
     """Boltz-1x default weights.
 
     Values are taken from the released Boltz ``get_potentials``. They are the
     only published settings validated against PoseBusters at scale, so they are
     the right starting point; retuning should be driven by a benchmark rather
     than intuition.
+
+    Both arguments exist so a run can change exactly one thing and say so in
+    its config, rather than editing the literals below:
+
+    ``weight_overrides``
+        ``{term_name: guidance_weight}``. Resampling weights are left alone.
+    ``interval_overrides``
+        ``{term_name: guidance_interval}``. Widening the interval on an
+        expensive term buys inner iterations for a cheap one at no net cost.
+
+    Names are checked against the spec table, so a typo raises instead of
+    silently leaving the default in place -- an arm that quietly ran the
+    baseline config would be worse than one that failed.
     """
     from .schedules import ExponentialInterpolation, PiecewiseStepFunction
 
@@ -262,22 +278,45 @@ def default_terms() -> tuple[Term, ...]:
             params=dict(buffer=2.0))),
     ]
 
+    known = {name for name, _ in specs}
+    for label, table in (("weight_overrides", weight_overrides),
+                         ("interval_overrides", interval_overrides)):
+        for name in table or {}:
+            if name not in known:
+                raise KeyError(
+                    f"{label}: {name!r} is not an active term "
+                    f"(active: {sorted(known)})"
+                )
+
     terms = []
     for name, spec in specs:
         cls = CLASS_REGISTRY[name]
         terms.append(Term(
             name=name,
             potential=cls(spec["params"]),
-            guidance_weight=spec["guidance_weight"],
+            guidance_weight=(weight_overrides or {}).get(
+                name, spec["guidance_weight"]),
             resampling_weight=spec["resampling_weight"],
-            guidance_interval=spec["guidance_interval"],
+            guidance_interval=(interval_overrides or {}).get(
+                name, spec["guidance_interval"]),
         ))
     return tuple(terms)
 
 
-def default_config(**overrides: Any) -> SteeringConfig:
-    """A ready-to-use configuration with Boltz-1x defaults."""
-    cfg = SteeringConfig(terms=default_terms())
+def default_config(
+    weight_overrides: Optional[Mapping[str, Any]] = None,
+    interval_overrides: Optional[Mapping[str, int]] = None,
+    **overrides: Any,
+) -> SteeringConfig:
+    """A ready-to-use configuration with Boltz-1x defaults.
+
+    Keyword arguments other than the two term-table ones set
+    :class:`SteeringConfig` fields directly.
+    """
+    cfg = SteeringConfig(terms=default_terms(
+        weight_overrides=weight_overrides,
+        interval_overrides=interval_overrides,
+    ))
     for k, v in overrides.items():
         if not hasattr(cfg, k):
             raise AttributeError(f"unknown SteeringConfig field: {k!r}")

@@ -55,12 +55,56 @@ STATS: dict[str, Any] = {
     "ligand_chains": 0,  # ligand chains rebuilt across those batches
     "guided_steps": 0,   # denoising steps guidance ran at
     "contexts": [],      # per-target ChemicalContext.summary() strings
+    # Stereo coverage. A ligand whose stereocentres were never perceived gets
+    # restrained toward nothing, and the run is indistinguishable from a fully
+    # restrained one unless these are read: `perceived` counts centres RDKit
+    # found on the rebuilt molecule, `restrained` counts the ones that survived
+    # into the constraint set.
+    "stereocentres_perceived": 0,
+    "stereocentres_restrained": 0,
+    "skipped_chains": 0,          # ligand chains dropped, for any reason
+    "charge_repaired_chains": 0,  # chains that only sanitized after charge repair
 }
+
+
+# Per-step stereo trace, off by default. Answers "when does the model commit to
+# a stereocentre, and does guidance ever move it back across?" -- which decides
+# whether guidance can be confined to the steps where stereo is still fluid.
+TRACE: dict[str, Any] = {"enabled": False, "steps": []}
+
+
+def _record_stereo(engine, tau: int, sigma: float, before, after) -> None:
+    """Log the correct-sign fraction on x0, before and after guidance.
+
+    Scored on the same improper dihedral the restraint acts on, with the same
+    convention (an R centre is positive). Centres nearer the planar
+    configuration than the dead zone are counted separately: a centre parked at
+    the barrier has not been decided, and folding it into either side hides
+    exactly the behaviour this is meant to show.
+    """
+    ctx = engine.ctx
+    if ctx is None or ctx.chiral_index.shape[1] == 0:
+        return
+    from ..potentials import ChiralAtomPotential
+
+    potential = ChiralAtomPotential({})
+    want = torch.where(ctx.chiral_is_r.bool(), 1.0, -1.0)
+    row: dict[str, Any] = {"step": tau, "sigma": sigma}
+    for label, coords in (("before", before), ("after", after)):
+        phi = potential.compute_variable(coords, ctx.chiral_index,
+                                         need_grad=False)
+        decided = phi.abs() > 0.26
+        row[f"{label}_correct"] = float(
+            ((torch.sign(phi) == want) & decided).float().mean())
+        row[f"{label}_undecided"] = float((~decided).float().mean())
+    TRACE["steps"].append(row)
 
 
 def reset_stats() -> None:
     """Zero :data:`STATS`, e.g. between targets or between A/B arms."""
-    STATS.update(targets=0, ligand_chains=0, guided_steps=0, contexts=[])
+    STATS.update(targets=0, ligand_chains=0, guided_steps=0, contexts=[],
+                 stereocentres_perceived=0, stereocentres_restrained=0,
+                 skipped_chains=0, charge_repaired_chains=0)
 
 
 # ``MoleculeType.LIGAND`` from ``openfold3.core.data.resources.residues``.
@@ -120,6 +164,32 @@ def _reference_coords(ref_pos) -> Optional[np.ndarray]:
     while coords.ndim > 2:
         coords = coords[0]
     return coords if coords.ndim == 2 else None
+
+
+def _repair_formal_charges(mol) -> None:
+    """Assign the formal charges implied by the bonding, in place.
+
+    An atom carrying more bonds than its default valence allows is charged,
+    not broken: N with four bonds is ammonium, B with four is borate. Group 13
+    accepts the extra bond as a lone pair donation and goes negative;
+    everything else goes positive.
+
+    Elements with no single default valence (``GetDefaultValence`` returns -1,
+    e.g. the transition metals) are left untouched -- guessing there would turn
+    a sanitization failure into a wrong molecule, which is worse.
+    """
+    from rdkit import Chem
+
+    periodic_table = Chem.GetPeriodicTable()
+    mol.UpdatePropertyCache(strict=False)
+    for atom in mol.GetAtoms():
+        default = periodic_table.GetDefaultValence(atom.GetAtomicNum())
+        excess = atom.GetExplicitValence() - default
+        if default < 0 or excess <= 0:
+            continue
+        atom.SetFormalCharge(-excess if atom.GetAtomicNum() in (5, 13)
+                             else excess)
+    mol.UpdatePropertyCache(strict=False)
 
 
 def _mols_from_atom_array(
@@ -184,7 +254,19 @@ def _mols_from_atom_array(
 
         mol = rw.GetMol()
         try:
-            Chem.SanitizeMol(mol)
+            try:
+                Chem.SanitizeMol(mol)
+            except Exception:
+                # OF3's AtomArray carries elements and bond orders but no
+                # formal charges, so anything hypervalent-looking -- a
+                # quaternary nitrogen, a borate -- fails sanitization and the
+                # whole chain used to be dropped. On the 100-target RNP set
+                # that silently left 7 targets completely unsteered, and
+                # quaternary N is itself a stereocentre class, so it is exactly
+                # the population this is meant to fix.
+                _repair_formal_charges(mol)
+                Chem.SanitizeMol(mol)
+                STATS["charge_repaired_chains"] += 1
             # Stereo perception needs 3D coordinates; use the reference
             # conformer when the batch carries one and it is not degenerate.
             if coords is not None and sel.max() < len(coords):
@@ -200,8 +282,18 @@ def _mols_from_atom_array(
         except Exception as exc:
             logger.warning("foldsteer: could not sanitize ligand %s (%s)",
                            chain, exc)
+            STATS["skipped_chains"] += 1
             continue
 
+        # Counted with the same rule `chiral_constraints` enumerates by, or the
+        # comparison is meaningless: the R/S-only call omits the lowercase r/s
+        # centres that are now restrained, so `restrained` came out larger than
+        # `perceived` and the shortfall warning fired backwards.
+        STATS["stereocentres_perceived"] += sum(
+            1 for e in Chem.FindPotentialStereo(mol)
+            if str(e.type) == "Atom_Tetrahedral"
+            and str(e.specified) == "Specified"
+        )
         mols.append(mol)
         idx_maps.append({local: int(g) for local, g in enumerate(sel)})
     return mols, idx_maps
@@ -269,9 +361,100 @@ def context_from_of3_batch(
     )
     STATS["targets"] += 1
     STATS["ligand_chains"] += len(mols)
+    STATS["stereocentres_restrained"] += int(ctx.chiral_index.shape[1])
     STATS["contexts"].append(ctx.summary())
     logger.info("foldsteer: %d ligand chain(s); %s", len(mols), ctx.summary())
     return ctx
+
+
+def _steered_loop(
+    sampler: Any,
+    engine: SteeringEngine,
+    config: SteeringConfig,
+    *,
+    batch: Mapping[str, Any],
+    xl: torch.Tensor,
+    atom_mask: torch.Tensor,
+    noise_schedule: torch.Tensor,
+    start_step: int,
+    denoise_kwargs: Mapping[str, Any],
+) -> torch.Tensor:
+    """OF3's denoising loop with guidance and Feynman-Kac folded in.
+
+    Shared by both patch seams (see :func:`patch_sample_diffusion`). The
+    arithmetic is identical in either host -- OpenBind's ``forward`` body and
+    OpenFold3's ``_sample_rollout`` body are the same lines -- so keeping one
+    copy is what stops the two seams drifting apart.
+    """
+    from openfold3.core.model.structure.augmentation import (
+        centre_random_augmentation,
+    )
+
+    num_steps = len(noise_schedule) - 1
+
+    for tau, c_tau in enumerate(noise_schedule[1:]):
+        if tau < start_step:
+            continue
+        xl = centre_random_augmentation(xl=xl, atom_mask=atom_mask)
+
+        gamma = sampler.gamma_0 if c_tau > sampler.gamma_min else 0
+        t = noise_schedule[tau] * (gamma + 1)
+        noise_var = float(
+            (sampler.noise_scale**2) * (t**2 - noise_schedule[tau] ** 2)
+        )
+        noise = (
+            sampler.noise_scale
+            * torch.sqrt(t**2 - noise_schedule[tau] ** 2)
+            * torch.randn_like(xl)
+        )
+        xl_noisy = xl + noise
+
+        xl_denoised = sampler.diffusion_module(
+            batch=batch, xl_noisy=xl_noisy, token_mask=batch["token_mask"],
+            atom_mask=atom_mask, t=t.to(xl_noisy.device), **denoise_kwargs,
+        )
+
+        steering_t = 1.0 - (tau / max(1, num_steps))
+
+        # --- guidance on the denoised prediction ---
+        flat = xl_denoised.reshape(-1, *xl_denoised.shape[-2:])
+        update = engine.guide(flat, steering_t)
+        if TRACE["enabled"]:
+            _record_stereo(engine, tau, float(t), flat, flat + update)
+        xl_denoised = (flat + update).reshape_as(xl_denoised)
+        update = update.reshape_as(xl_denoised)
+        if config.guidance:
+            STATS["guided_steps"] += 1
+
+        scaled_update = update * -1.0 * sampler.step_scale * (c_tau - t) / t
+
+        # --- Feynman-Kac resampling ---
+        if engine.should_resample(tau, num_steps, noise_var):
+            idx = engine.resample_indices(
+                xl_denoised.reshape(-1, *xl_denoised.shape[-2:]),
+                steering_t, tau, num_steps,
+                noise=noise.reshape(-1, *noise.shape[-2:]),
+                scaled_guidance_update=scaled_update.reshape(
+                    -1, *scaled_update.shape[-2:]
+                ),
+                noise_var=noise_var,
+            )
+
+            def pick(tensor: torch.Tensor) -> torch.Tensor:
+                """Select surviving particles, preserving [B, S, N, 3]."""
+                b = tensor.shape[0]
+                flat_t = tensor.reshape(-1, *tensor.shape[-2:])[idx]
+                return flat_t.reshape(b, -1, *tensor.shape[-2:])
+
+            xl, xl_noisy, xl_denoised = (pick(xl), pick(xl_noisy),
+                                         pick(xl_denoised))
+
+        delta = (xl_noisy - xl_denoised) / t
+        dt = c_tau - t
+        xl = xl_noisy + sampler.step_scale * dt * delta
+
+    engine.reset()
+    return xl
 
 
 def patch_sample_diffusion(
@@ -288,13 +471,26 @@ def patch_sample_diffusion(
     dict; replacing the class would mean rebuilding the model. Patching the
     bound method leaves checkpoint loading untouched.
 
+    Two seams, picked automatically:
+
+    * ``_sample_rollout`` -- OpenFold3 >= 0.4.5, where the denoising loop was
+      lifted out of ``forward`` into its own method. ``xl`` arrives as an
+      argument and the loop may start partway through the schedule.
+    * ``forward`` -- OpenBind, and OpenFold3 at 0.4.4 and earlier, where the
+      loop is still inlined. ``xl`` is initialised inside, so the wrapper has
+      to reproduce that initialisation; it uses the same expression as the
+      host, so an unsteered run consumes the RNG in the same order.
+
     Feynman-Kac steering needs ``no_rollout_samples`` to be a multiple of
     ``num_particles``: OF3's rollout-sample axis is reused as the particle
     axis, and the surviving particles become the returned samples.
     """
     config = config or default_config()
     sampler = model.sample_diffusion
-    original = sampler._sample_rollout
+
+    seam = "_sample_rollout" if hasattr(sampler, "_sample_rollout") else "forward"
+    original = getattr(sampler, seam)
+    had_own = seam in sampler.__dict__
 
     def steered_rollout(*args, **kwargs):
         batch = kwargs.get("batch")
@@ -305,89 +501,71 @@ def patch_sample_diffusion(
         ctx = context_from_of3_batch(batch, device=xl.device)
         if ctx is None or not config.active():
             return original(*args, **kwargs)
-        engine = SteeringEngine(config, ctx.to(xl.device))
 
-        noise_schedule = kwargs["noise_schedule"]
-        atom_mask = kwargs["atom_mask"]
-        start_step = kwargs.get("start_step", 0)
-        num_steps = len(noise_schedule) - 1
-
-        from openfold3.core.model.structure.augmentation import (
-            centre_random_augmentation,
+        return _steered_loop(
+            sampler, SteeringEngine(config, ctx.to(xl.device)), config,
+            batch=batch,
+            xl=xl,
+            atom_mask=kwargs["atom_mask"],
+            noise_schedule=kwargs["noise_schedule"],
+            start_step=kwargs.get("start_step", 0),
+            denoise_kwargs={
+                k: v for k, v in kwargs.items()
+                if k not in ("xl", "start_step", "noise_schedule",
+                             "atom_mask", "batch")
+            },
         )
 
-        denoise_kwargs = {
-            k: v for k, v in kwargs.items()
-            if k not in ("xl", "start_step", "noise_schedule", "atom_mask", "batch")
-        }
+    def steered_forward(*args, **kwargs):
+        batch = kwargs.get("batch")
+        noise_schedule = kwargs.get("noise_schedule")
+        no_rollout_samples = kwargs.get("no_rollout_samples")
+        # The only call site passes everything by keyword
+        # (``projects/of3_all_atom/model.py``). Anything else is not a shape
+        # this wrapper can read, so hand it straight back.
+        if args or batch is None or noise_schedule is None or no_rollout_samples is None:
+            return original(*args, **kwargs)
 
-        for tau, c_tau in enumerate(noise_schedule[1:]):
-            if tau < start_step:
-                continue
-            xl = centre_random_augmentation(xl=xl, atom_mask=atom_mask)
+        atom_mask = batch["atom_mask"]
 
-            gamma = sampler.gamma_0 if c_tau > sampler.gamma_min else 0
-            t = noise_schedule[tau] * (gamma + 1)
-            noise_var = float(
-                (sampler.noise_scale**2) * (t**2 - noise_schedule[tau] ** 2)
-            )
-            noise = (
-                sampler.noise_scale
-                * torch.sqrt(t**2 - noise_schedule[tau] ** 2)
-                * torch.randn_like(xl)
-            )
-            xl_noisy = xl + noise
+        # The context must be built *before* ``xl``: on the no-ligand path we
+        # delegate to the host, which draws its own ``xl``, and drawing one
+        # here first would desynchronise the RNG from an unsteered run.
+        ctx = context_from_of3_batch(batch, device=atom_mask.device)
+        if ctx is None or not config.active():
+            return original(*args, **kwargs)
 
-            xl_denoised = sampler.diffusion_module(
-                batch=batch, xl_noisy=xl_noisy, token_mask=batch["token_mask"],
-                atom_mask=atom_mask, t=t.to(xl_noisy.device), **denoise_kwargs,
-            )
+        batch_dim, num_atoms = atom_mask.shape[0], atom_mask.shape[-1]
+        xl = noise_schedule[0] * torch.randn(
+            (batch_dim, no_rollout_samples, num_atoms, 3),
+            device=atom_mask.device,
+            dtype=atom_mask.dtype,
+        )
 
-            steering_t = 1.0 - (tau / max(1, num_steps))
+        return _steered_loop(
+            sampler, SteeringEngine(config, ctx.to(xl.device)), config,
+            batch=batch,
+            xl=xl,
+            atom_mask=atom_mask,
+            noise_schedule=noise_schedule,
+            start_step=0,
+            denoise_kwargs={
+                k: v for k, v in kwargs.items()
+                if k not in ("batch", "noise_schedule", "no_rollout_samples")
+            },
+        )
 
-            # --- guidance on the denoised prediction ---
-            flat = xl_denoised.reshape(-1, *xl_denoised.shape[-2:])
-            update = engine.guide(flat, steering_t)
-            xl_denoised = (flat + update).reshape_as(xl_denoised)
-            if config.guidance:
-                STATS["guided_steps"] += 1
-
-            scaled_update = (
-                update * -1.0 * sampler.step_scale * (c_tau - t) / t
-            ).reshape_as(xl_denoised)
-
-            # --- Feynman-Kac resampling ---
-            if engine.should_resample(tau, num_steps, noise_var):
-                idx = engine.resample_indices(
-                    xl_denoised.reshape(-1, *xl_denoised.shape[-2:]),
-                    steering_t, tau, num_steps,
-                    noise=noise.reshape(-1, *noise.shape[-2:]),
-                    scaled_guidance_update=scaled_update.reshape(
-                        -1, *scaled_update.shape[-2:]
-                    ),
-                    noise_var=noise_var,
-                )
-
-                def pick(tensor: torch.Tensor) -> torch.Tensor:
-                    """Select surviving particles, preserving [B, S, N, 3]."""
-                    b = tensor.shape[0]
-                    flat_t = tensor.reshape(-1, *tensor.shape[-2:])[idx]
-                    return flat_t.reshape(b, -1, *tensor.shape[-2:])
-
-                xl, xl_noisy, xl_denoised = (pick(xl), pick(xl_noisy),
-                                             pick(xl_denoised))
-
-            delta = (xl_noisy - xl_denoised) / t
-            dt = c_tau - t
-            xl = xl_noisy + sampler.step_scale * dt * delta
-
-        engine.reset()
-        return xl
-
-    sampler._sample_rollout = steered_rollout
+    # nn.Module.__setattr__ only intercepts Parameters, Modules and Tensors, so
+    # a plain function lands in the instance __dict__ and shadows the class
+    # method -- which is what ``self.forward`` inside Module._call_impl picks up.
+    setattr(sampler, seam,
+            steered_rollout if seam == "_sample_rollout" else steered_forward)
 
     def unpatch() -> None:
-        sampler._sample_rollout = original
+        if had_own:
+            setattr(sampler, seam, original)
+        else:
+            sampler.__dict__.pop(seam, None)
 
     return unpatch
 
